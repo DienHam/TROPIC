@@ -216,3 +216,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# TROPIC smoke-run artifacts
+tropic_smoke_run.jsonl
+*.jsonl
+
+# Notebook artifacts
+.ipynb_checkpoints/
+*.executed.ipynb
+tropic_vs_opsd_results.csv
+
+# Stray nbconvert execution artifacts (CWD = notebooks/ during --execute)
+notebooks/tropic/
