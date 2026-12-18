@@ -1,4 +1,5 @@
-"""Phase 4: on-policy rollout generation ("student acts", Algorithm 1 line 3)."""
+"""Rollout sampling with `transformers.generate` (the training script uses vLLM replicas instead when
+`--vllm-gpu-ids` is given, see tropic/vllm_client.py)."""
 from __future__ import annotations
 
 import torch
@@ -16,18 +17,7 @@ def generate_rollout(
     top_p: float = 1.0,
     top_k: int | None = None,
 ) -> tuple[Tensor, int]:
-    """Sample o ~ pi_theta(.|x) from the student context only.
-
-    `top_k`: OPSD's own real training-time rollout sampling uses `top_k=20`
-    (scripts/run_opsd_1b.sh, verified live) alongside temperature=1.1/top_p=0.95
-    - left as an optional (default None = HF's own unrestricted default) so
-    older callers (the GSM8K CPU smoke test) are unaffected.
-
-    Returns (generated_ids, gen_len) with the prompt stripped off and any
-    trailing EOS token stripped as well (so gen_len only counts genuine
-    generated content that later gets scored by the teacher/old/student
-    forward passes).
-    """
+    """Sample one rollout from the student prompt; returns (generated token ids without the EOS token, length)."""
     was_training = model.training
     model.eval()
     input_ids = student_prompt_ids.to(model.device).unsqueeze(0)
@@ -54,7 +44,5 @@ def generate_rollout(
         if len(eos_positions) > 0:
             generated = generated[: eos_positions[0].item()]
     if generated.shape[0] == 0:
-        # degenerate case (immediate EOS): keep at least 1 token so downstream
-        # shapes never collapse to zero-length tensors.
         generated = output[0, student_prompt_ids.shape[0] : student_prompt_ids.shape[0] + 1]
     return generated, generated.shape[0]

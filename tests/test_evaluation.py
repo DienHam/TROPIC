@@ -1,7 +1,6 @@
-"""Grading logic for AIME24/AIME25/HMMT25 - pure functions, no GPU needed."""
 from __future__ import annotations
 
-from tropic.eval import extract_boxed_answer, grade, load_benchmark, score_generations
+from tropic.evaluation import extract_boxed_answer, grade, load_benchmark, score_generations
 
 
 def test_extract_boxed_answer_basic():
@@ -36,24 +35,21 @@ def test_grade_matches_normalized_forms():
 
 def test_score_generations_matches_definitions():
     generations = [
-        ["\\boxed{1}", "\\boxed{2}", "\\boxed{1}"],  # gold=1 -> 2/3 correct
-        ["\\boxed{9}", "\\boxed{9}", "\\boxed{9}"],  # gold=5 -> 0/3 correct
+        ["\\boxed{1}", "\\boxed{2}", "\\boxed{1}"],
+        ["\\boxed{9}", "\\boxed{9}", "\\boxed{9}"],
     ]
     golds = ["1", "5"]
     result = score_generations("toy", generations, golds)
     assert result.k == 3
     assert result.num_problems == 2
     assert abs(result.avg_at_k - (2 + 0) / 6) < 1e-9
-    assert abs(result.pass_at_k - 0.5) < 1e-9  # only problem 0 has >=1 correct
-
-
-# --- live dataset smoke checks (network required; skip gracefully if offline) ---
+    assert abs(result.pass_at_k - 0.5) < 1e-9
 
 
 def _load_or_skip(name):
     try:
         return load_benchmark(name, num_problems=3)
-    except Exception as e:  # pragma: no cover - environment dependent
+    except Exception as e:
         import pytest
 
         pytest.skip(f"could not load {name} (offline?): {e}")
