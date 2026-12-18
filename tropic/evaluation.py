@@ -1,28 +1,12 @@
-"""Evaluation on OPSD's own benchmark suite: AIME24, AIME25, HMMT25.
+"""Benchmarks and grading: avg@k and pass@k on AIME 2025, AIME 2026 and HMMT February 2025 (30 problems each).
 
-Dataset paths verified live against the actual OPSD eval script
-(github.com/siyan-zhao/OPSD/blob/main/eval/evaluate_math.py):
-    AIME24  -> HuggingFaceH4/aime_2024      (problem, solution, answer, url, year)
-    AIME25  -> yentinglin/aime_2025         (problem, solution, answer, url, year)
-    HMMT25  -> MathArena/hmmt_feb_2025      (problem, answer, problem_type)
-
-CORRECTED (an earlier version of this file assumed all three benchmarks give
-a bare integer `answer`, so a normalized string/int compare would "collapse
-to exactly" OPSD's own math_verify-based grading - checked live against the
-real HMMT25 data and this assumption is FALSE: roughly half of HMMT25's gold
-answers are non-integer LaTeX expressions, e.g. `\\frac{1}{576}`,
-`8\\sqrt{10}`, `14+4\\sqrt{37}`, `2^{25} \\cdot 26!`. A plain string/int
-compare produces false negatives whenever a correct answer is written in a
-mathematically-equivalent but textually different form (e.g. `1/576` vs
-`\\frac{1}{576}`), silently under-scoring HMMT25 specifically. AIME24/AIME25
-answers ARE always integers 0-999 by competition rule, so they were never
-affected.) Now uses `math_verify` (the exact package OPSD's own
-eval/evaluate_math.py uses: `from math_verify import parse, verify`) for
-symbolic/LaTeX-aware equivalence checking, with the same string-normalize
-fallback OPSD's own `grade_answer` uses if math_verify itself raises.
+The last \\boxed{} answer of a response is compared with the reference answer by Math-Verify, with an exact
+string/integer comparison as fallback. Set TROPIC_EVAL_DATA_DIR to read the benchmarks from local copies
+(one sub-folder per benchmark name).
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -36,20 +20,20 @@ except ImportError:
     _HAS_MATH_VERIFY = False
 
     class _MathVerifyTimeoutException(BaseException):
-        """Placeholder when math_verify isn't installed - never actually
-        raised (grade() only reaches the math_verify call path when
-        _HAS_MATH_VERIFY is True); exists so the `except` clause below has a
-        name to reference either way."""
+        pass
 
 BENCHMARKS = {
     "aime24": ("HuggingFaceH4/aime_2024", "train"),
     "aime25": ("yentinglin/aime_2025", "train"),
     "hmmt25": ("MathArena/hmmt_feb_2025", "train"),
+    "aime26": ("MathArena/aime_2026", "train"),
 }
 
 
 @dataclass
 class EvalProblem:
+    """One benchmark problem."""
+
     benchmark: str
     problem_id: str
     problem: str
@@ -57,9 +41,13 @@ class EvalProblem:
 
 
 def load_benchmark(name: str, num_problems: int | None = None) -> list[EvalProblem]:
+    """The first `num_problems` problems of a benchmark."""
     if name not in BENCHMARKS:
         raise ValueError(f"unknown benchmark {name!r}, expected one of {list(BENCHMARKS)}")
     path, split = BENCHMARKS[name]
+    eval_data_dir = os.environ.get("TROPIC_EVAL_DATA_DIR")
+    if eval_data_dir:
+        path = f"{eval_data_dir}/{name}"
     ds = load_dataset(path, split=split)
     if num_problems is not None:
         ds = ds.select(range(min(num_problems, len(ds))))
@@ -74,11 +62,7 @@ _BOXED_RE = re.compile(r"\\boxed\{")
 
 
 def extract_boxed_answer(text: str) -> str | None:
-    """Find the LAST \\boxed{...} in `text` and return its (brace-balanced) content.
-
-    Mirrors OPSD's own extract_boxed_answer: models sometimes emit multiple
-    boxed spans while thinking out loud, and the final one is the answer.
-    """
+    """Content of the last \\boxed{...}, with nested braces; None if there is none."""
     matches = list(_BOXED_RE.finditer(text))
     if not matches:
         return None
@@ -92,7 +76,7 @@ def extract_boxed_answer(text: str) -> str | None:
             depth -= 1
         i += 1
     if depth != 0:
-        return None  # unbalanced braces, e.g. truncated generation
+        return None
     return text[start : i - 1].strip()
 
 
@@ -101,9 +85,6 @@ def _normalize_answer(ans: str) -> str:
 
 
 def _string_fallback_grade(pred: str, gold: str) -> bool:
-    """OPSD's own fallback (`grade_answer`'s except branch): lowercase,
-    strip `$`/spaces, compare as strings - used only when math_verify itself
-    raises, or isn't installed at all."""
     pred_norm = pred.replace("$", "").replace(" ", "").lower().strip()
     gold_norm = gold.replace("$", "").replace(" ", "").lower().strip()
     if pred_norm == gold_norm:
@@ -115,17 +96,7 @@ def _string_fallback_grade(pred: str, gold: str) -> bool:
 
 
 def grade(predicted_text: str, gold_answer: str) -> bool:
-    """True iff the LAST \\boxed{...} in `predicted_text` is mathematically
-    equivalent to `gold_answer`.
-
-    Mirrors OPSD's own eval/evaluate_math.py `grade_answer` exactly: parse
-    both sides with `math_verify` (wrapping bare expressions in `$...$` for
-    LaTeX parsing) and check symbolic equivalence - this correctly handles
-    HMMT25's non-integer answers (fractions, radicals, factorials - see
-    module docstring), where a plain string/int compare would under-score
-    correct-but-differently-formatted answers. Falls back to a normalized
-    string/int compare only if math_verify raises or isn't installed.
-    """
+    """Whether the last boxed answer of a response equals the reference answer."""
     predicted = extract_boxed_answer(predicted_text)
     if predicted is None:
         return False
@@ -136,38 +107,26 @@ def grade(predicted_text: str, gold_answer: str) -> bool:
             gold_wrapped = gold_answer if "$" in gold_answer else f"${gold_answer}$"
             pred_parsed = _mv_parse(pred_wrapped, fallback_mode="no_fallback")
             gold_parsed = _mv_parse(gold_wrapped, fallback_mode="no_fallback")
-            # raise_on_error=True: math_verify's own default (False) SWALLOWS
-            # internal errors and returns a plain False instead of raising -
-            # indistinguishable from "genuinely not equivalent" and defeats
-            # our except-fallback below entirely (verified live: on an
-            # environment where verify()'s internal multiprocessing timeout
-            # mechanism itself fails, it silently returns False rather than
-            # erroring). Forcing True makes that a catchable exception instead.
             return bool(_mv_verify(gold_parsed, pred_parsed, timeout_seconds=5, raise_on_error=True))
         except (Exception, _MathVerifyTimeoutException):
-            # math_verify.errors.TimeoutException inherits from BaseException,
-            # NOT Exception (verified live: `TimeoutException.__mro__` ==
-            # (TimeoutException, BaseException, object)) - a bare `except
-            # Exception:` does NOT catch it, so a single pathologically slow
-            # comparison (a real crash hit mid-training, see chat history)
-            # takes down the whole process instead of just failing this one
-            # grade() call. Caught explicitly here alongside Exception.
             return _string_fallback_grade(predicted, gold_answer)
     return _string_fallback_grade(predicted, gold_answer)
 
 
 @dataclass
 class BenchmarkResult:
+    """avg@k: fraction of correct samples; pass@k: fraction of problems with at least one correct sample."""
+
     benchmark: str
     num_problems: int
     k: int
-    avg_at_k: float  # OPSD's Average@N: total correct / total generations
-    pass_at_k: float  # fraction of problems with >=1 correct sample
+    avg_at_k: float
+    pass_at_k: float
     per_problem_correct_fraction: list[float] = field(default_factory=list)
 
 
 def score_generations(benchmark: str, generations: list[list[str]], golds: list[str]) -> BenchmarkResult:
-    """generations[i] = list of k sampled completions for problem i."""
+    """Grade k samples per problem."""
     assert len(generations) == len(golds)
     k = len(generations[0]) if generations else 0
     total_correct = 0

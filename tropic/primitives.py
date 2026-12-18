@@ -1,15 +1,6 @@
-"""Pure-tensor math primitives for TROPIC.
+"""Per-position building blocks of TROPIC (Section 3.2 and Appendix B of the paper).
 
-Everything here operates on log-probabilities of shape [..., V] (already
-log_softmax'd along the last dim) unless noted otherwise, and is independent
-of any language model. This lets the core algorithm (Eq. 8-19 of
-TROPIC_Version_Control.pdf) be unit-tested without ever touching Qwen2.5.
-
-Naming follows the paper:
-    log_teacher  -> log pi^T_t   (or log pi-bar^T_t after debiasing)
-    log_old      -> log pi^old_t (checkpoint that produced the roll-out)
-    log_student  -> log pi^S_t   (trainable)
-    log_pi_eps   -> log pi^eps_t (projected target, Eq. 14)
+All distributions are log-probabilities over the last dimension; leading dimensions index positions.
 """
 from __future__ import annotations
 
@@ -18,25 +9,16 @@ import math
 import torch
 from torch import Tensor
 
-# ---------------------------------------------------------------------------
-# Basic KL on categorical distributions given as log-probabilities.
-# ---------------------------------------------------------------------------
-
 
 def kl_categorical(log_p: Tensor, log_q: Tensor, dim: int = -1) -> Tensor:
-    """KL(p ‖ q) = sum_v p(v) (log p(v) - log q(v))."""
+    """KL(p || q) = sum_v p(v) (log p(v) - log q(v))."""
     p = log_p.exp()
     return (p * (log_p - log_q)).sum(dim=dim)
 
 
 def normalize_log(logits: Tensor, dim: int = -1) -> Tensor:
-    """log_softmax, exposed under a name that matches the paper's ⌊·⌋-free algebra."""
+    """log-softmax."""
     return logits - torch.logsumexp(logits, dim=dim, keepdim=True)
-
-
-# ---------------------------------------------------------------------------
-# Eq. 11 - classifier-free guidance debiasing of the teacher (alpha=0 -> no-op).
-# ---------------------------------------------------------------------------
 
 
 def debias_logits(
@@ -44,25 +26,18 @@ def debias_logits(
     logits_context_only: Tensor | None,
     alpha: float = 0.0,
 ) -> Tensor:
-    """z_theta(.|x,o<t,r) - alpha * z_theta(.|empty,o<t,r), pre-softmax.
+    """Logits of the debiased teacher, Eq. (4): z^T - alpha * z^R (normalize with `normalize_log`).
 
-    For TROPIC-P (alpha=0) this is the identity and the caller should never
-    have computed `logits_context_only` in the first place (skip the extra
-    forward pass entirely) - this function only exists so TROPIC-G can reuse
-    the exact same code path later.
+    `logits_with_context` are the teacher logits with problem and reference (z^T), `logits_context_only`
+    those with the problem emptied (z^R). alpha = 0 returns the raw teacher.
     """
     if alpha == 0.0 or logits_context_only is None:
         return logits_with_context
     return logits_with_context - alpha * logits_context_only
 
 
-# ---------------------------------------------------------------------------
-# Eq. 14-15, Proposition 2 - closed-form projection onto the KL ball.
-# ---------------------------------------------------------------------------
-
-
 def build_log_pi_eps(s: Tensor, log_teacher: Tensor, log_old: Tensor) -> Tensor:
-    """log pi^eps_s(v) = s*log_teacher(v) + (1-s)*log_old(v) - logZ_s, Eq. 14."""
+    """Geometric interpolation of Eq. (6): log pi_s = s log pi^G + (1 - s) log pi^old - log Z_s."""
     if s.dim() == log_teacher.dim() - 1:
         s = s.unsqueeze(-1)
     unnorm = s * log_teacher + (1.0 - s) * log_old
@@ -70,7 +45,7 @@ def build_log_pi_eps(s: Tensor, log_teacher: Tensor, log_old: Tensor) -> Tensor:
 
 
 def phi(s: Tensor, log_teacher: Tensor, log_old: Tensor) -> Tensor:
-    """phi(s) = KL(pi^eps_s ‖ pi^old), Eq. 15. Strictly increasing, phi(0)=0."""
+    """g(s) = KL(pi_s || pi^old), non-decreasing in s (Eq. (9))."""
     log_pi_eps = build_log_pi_eps(s, log_teacher, log_old)
     return kl_categorical(log_pi_eps, log_old)
 
@@ -82,12 +57,9 @@ def bisect_step_size(
     tol: float = 1e-6,
     max_iter: int = 60,
 ) -> Tensor:
-    """Solve phi(s) = epsilon for s in (0,1], per leading-dim position.
-
-    log_teacher, log_old: [..., V]. Returns s: [...] (one scalar per position).
-    s=1 exactly when the constraint is already idle (KL(teacher||old) <= eps).
-    """
-    del tol  # fixed-iteration bisection; 60 halvings is far below any float tol
+    """Step s_t per position: 1 if KL(pi^G || pi^old) <= epsilon, else the root of g(s) = epsilon in (0, 1),
+    found with `max_iter` bisection steps (Appendix B)."""
+    del tol
     kl_at_1 = kl_categorical(log_teacher, log_old)
     idle = kl_at_1 <= epsilon
 
@@ -116,11 +88,9 @@ def project_to_kl_ball(
     tol: float = 1e-6,
     max_iter: int = 60,
 ) -> tuple[Tensor, Tensor]:
-    """Proposition 2: closed-form projection of the (debiased) teacher onto B_t.
+    """Information projection of the teacher onto the KL ball of radius epsilon around pi^old, Eqs. (5)-(6).
 
-    Returns (log_pi_eps, s). Caller is responsible for `.detach()`-ing the
-    inputs beforehand (this function does not carry gradient by design: the
-    projected object is the *target*, never the policy being optimized).
+    Returns (log pi^eps, s). The inputs must carry no gradient: the projected target is fixed during the update.
     """
     s = bisect_step_size(log_teacher, log_old, epsilon, tol, max_iter)
     log_pi_eps = build_log_pi_eps(s, log_teacher, log_old)
@@ -136,11 +106,7 @@ def debias_and_project(
     tol: float = 1e-6,
     max_iter: int = 60,
 ) -> tuple[Tensor, Tensor]:
-    """Two-step reference implementation: debias (Eq. 11) then project (Eq. 13-14).
-
-    Used by TROPIC-G, and by tests/test_primitives.py to check that this
-    matches the one-shot log-linear composition of Eq. 16.
-    """
+    """Debias (Eq. (4)) then project (Eqs. (5)-(6)) over the full vocabulary."""
     logits_debiased = debias_logits(logits_with_context, logits_context_only, alpha)
     log_teacher_bar = normalize_log(logits_debiased)
     return project_to_kl_ball(log_teacher_bar, log_old, epsilon, tol, max_iter)
@@ -153,12 +119,7 @@ def compose_log_linear(
     alpha: float,
     s: Tensor,
 ) -> Tensor:
-    """Eq. 16: z^eps_t = s*z(x,o<t,r) - s*alpha*z(empty,o<t,r) + (1-s)*log_old.
-
-    Takes a *given* step size `s` (e.g. computed by debias_and_project) and
-    builds the target directly from the three cached logit tensors in one
-    log-linear combination, with coefficients (s, -s*alpha, 1-s).
-    """
+    """The same target in one log-linear step: s z^T - s alpha z^R + (1 - s) log pi^old, normalized."""
     if s.dim() == log_old.dim() - 1:
         s = s.unsqueeze(-1)
     ctx_only_term = 0.0 if (alpha == 0.0 or logits_context_only is None) else s * alpha * logits_context_only
@@ -166,17 +127,10 @@ def compose_log_linear(
     return normalize_log(z_eps)
 
 
-# ---------------------------------------------------------------------------
-# Eq. 17, Proposition 4 - student-skewed reverse KL.
-# ---------------------------------------------------------------------------
-
-
 def skewed_reverse_kl(log_student: Tensor, log_target: Tensor, beta: float) -> Tensor:
-    """D^(beta)(p ‖ q) = KL(p ‖ beta*p + (1-beta)*q), Eq. 17.
+    """Skewed reverse KL of Eq. (7): KL(p || beta p + (1 - beta) q), with p the student and q the target.
 
-    Computed in log-space via logsumexp for numerical stability; recovers the
-    ordinary reverse KL as beta -> 0 and is bounded above by log(1/beta)
-    (Proposition 4) for any beta in (0, 1].
+    Every log-ratio is at most log(1/beta), so the per-position loss lies in [0, log(1/beta)] (Eq. (10)).
     """
     if not (0.0 < beta <= 1.0):
         raise ValueError(f"beta must be in (0, 1], got {beta}")
@@ -189,7 +143,7 @@ def skewed_reverse_kl(log_student: Tensor, log_target: Tensor, beta: float) -> T
 
 
 def skewed_ratio_bound_check(log_student: Tensor, log_target: Tensor, beta: float) -> Tensor:
-    """Per-token likelihood ratio p(v)/(beta*p(v)+(1-beta)*q(v)); must be <= 1/beta."""
+    """Ratios p / (beta p + (1 - beta) q); each is at most 1/beta."""
     log_beta = math.log(beta)
     log_1mb = math.log1p(-beta) if beta < 1.0 else float("-inf")
     stacked = torch.stack([log_beta + log_student, log_1mb + log_target], dim=0)
@@ -197,17 +151,10 @@ def skewed_ratio_bound_check(log_student: Tensor, log_target: Tensor, beta: floa
     return (log_student - log_m).exp()
 
 
-# ---------------------------------------------------------------------------
-# Sparsification: shared top-K mask + default tail mass (Remark 4).
-# ---------------------------------------------------------------------------
-
-
 def build_shared_topk_mask(log_ref: Tensor, sampled_token_ids: Tensor, top_k: int) -> Tensor:
-    """Fixed-width [..., top_k] index tensor: top-K tokens by `log_ref` mass,
-    always including `sampled_token_ids` (swapped into the lowest-mass slot
-    if it would otherwise be dropped). Reuse this SAME index tensor for every
-    distribution (pi^S, pi^old, pi-bar^T, pi^eps) - that is what Remark 4
-    requires ("all distributions share a single mask")."""
+    """Indices [..., top_k] of the top-K tokens of `log_ref` (pi^old) at each position, always including the
+    sampled token (it replaces the lowest-ranked entry if needed). The same indices are used for every
+    distribution of that position."""
     probs = log_ref.exp()
     top_k = min(top_k, probs.shape[-1])
     _, topk_idx = torch.topk(probs, k=top_k, dim=-1)
@@ -220,9 +167,11 @@ def build_shared_topk_mask(log_ref: Tensor, sampled_token_ids: Tensor, top_k: in
 
 
 def apply_sparse_mask(log_p: Tensor, mask_indices: Tensor, default_mass: float) -> Tensor:
-    """Gather `log_p` onto `mask_indices`, add one tail bucket carrying at
-    least `default_mass`, and renormalize. Output is [..., K+1] log-probs
-    (differentiable w.r.t. log_p, so this may be applied to log_student too).
+    """Restrict a distribution to the K selected tokens plus one tail bucket holding the remaining mass.
+
+    The kept tokens keep their exact probabilities; the bucket holds max(1 - kept mass, default_mass), and the
+    K + 1 entries are renormalized (which changes anything only when the floor is active). Returns
+    log-probabilities of shape [..., K + 1], differentiable with respect to `log_p`.
     """
     gathered_log_p = torch.gather(log_p, dim=-1, index=mask_indices)
     gathered_p = gathered_log_p.exp()
@@ -235,5 +184,5 @@ def apply_sparse_mask(log_p: Tensor, mask_indices: Tensor, default_mass: float) 
 
 
 def total_variation(log_p: Tensor, log_q: Tensor, dim: int = -1) -> Tensor:
-    """TV(p, q) = 0.5 * sum_v |p(v) - q(v)|."""
+    """TV(p, q) = 0.5 sum_v |p(v) - q(v)|."""
     return 0.5 * (log_p.exp() - log_q.exp()).abs().sum(dim=dim)

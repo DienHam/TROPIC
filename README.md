@@ -1,107 +1,134 @@
-# TROPIC: Trust Regions for On-Policy Self-Distillation from Privileged Context
+# TROPIC: Trust Regions on the Target for On-Policy Self-Distillation from Privileged Context
 
-Official (research-prototype) implementation of **TROPIC**, which replaces the PPO-style
-ratio clipping used in on-policy self-distillation with a closed-form projection of the
-(debiased) privileged teacher onto a KL ball around the roll-out checkpoint.
+## Overview
 
-TROPIC is a drop-in replacement for the objective used by **OPSD**
-([*Self-Distilled Reasoner*](https://arxiv.org/abs/2601.18734), Zhao et al. 2026 —
-[github.com/siyan-zhao/OPSD](https://github.com/siyan-zhao/OPSD)): both train a single
-model to imitate a privileged version of itself (one that additionally sees the reference
-solution) on its own roll-outs. OPSD controls the update with per-token JSD clipping
-(`jsd_token_clip`); TROPIC controls the *target* instead, via a projection with a closed-form
-geometric path and provable feasibility (see `TROPIC_Version_Control.pdf` for the full
-derivation and proofs).
+On-policy self-distillation lets a model teach itself: a frozen copy that reads the reference solution supervises
+every token of the model's own rollouts, without a verifier or a larger teacher. **TROPIC** changes the target this
+teacher provides, at every position of a rollout:
 
-## Repository layout
+1. **Debiased teacher** (Eq. 4). The frozen model is queried twice, with and without the problem, and the
+   reference-only prediction is discounted in logit space: `pi^G = softmax(z^T - alpha * z^R)`.
+2. **Trust region on the target** (Eqs. 5-6). The debiased teacher is projected onto a KL ball of radius `epsilon`
+   around the policy that sampled the rollout. The projection has a closed form, a geometric interpolation
+   `pi^eps ∝ (pi^G)^s (pi^old)^(1-s)`, whose step `s` is found by bisection; every token keeps its signal.
+3. **Skewed reverse KL** (Eqs. 7-8). The student is trained toward this fixed target with
+   `KL(p || beta p + (1 - beta) q)`, which bounds the loss of each position by `log(1/beta)`.
+
+The target is computed over the 64 most likely tokens of the current policy plus one bucket for the remaining mass.
+
+## Repository structure
 
 ```
-tropic/
-  primitives.py   # core math: KL-ball projection (bisection), skewed reverse-KL, sparsification
-  data.py         # dual-context (student/teacher) prompt construction
-                  #   - GSM8K: cheap CPU smoke test (Qwen2.5-0.5B-Instruct)
-                  #   - siyanzhao/Openthoughts_math_30k_opsd: OPSD's real training set (Qwen3)
-  model.py        # ContextualPolicy: one model, three forward passes (student/teacher/checkpoint)
-  rollout.py      # on-policy generation
-  loss.py         # TROPIC-P objective (Eq. 18, alpha=0, mu=0)
-  baselines.py    # OPSD's objective (Generalized JSD + jsd_token_clip), same data/model/rollout
-  eval.py         # AIME24 / AIME25 / HMMT25 loaders + \boxed{} grading + avg@k scoring
-  train.py        # CLI training entry point (Algorithm 1, TROPIC-P)
-tests/            # unit tests for every checkable property in Section 9 of the paper,
-                  # plus grading/baseline-loss property tests
-scripts/
-  smoke_run.ps1           # CPU smoke test, Qwen2.5-0.5B-Instruct + GSM8K
-  check_trust_region.py   # verifies the trust region actually bounds drift (Proposition 5)
-  debug_dry_run.py        # local CPU run of the full train+eval loop (LoRA + gradient
-                          # accumulation), mirroring the notebook's DRY_RUN=True path
-notebooks/
-  TROPIC_vs_OPSD.ipynb    # single self-contained notebook: train + eval TROPIC-P and the
-                          # OPSD baseline under identical conditions on Qwen3-1.7B, and print
-                          # a comparison table on AIME24/AIME25/HMMT25
-configs/          # YAML configs for the CPU smoke test and the full GPU run
+├── train.py                 # training entry point: TROPIC or the OPSD baseline
+├── evaluate.py              # evaluation entry point (vLLM): avg@12 / pass@12
+├── tropic/
+│   ├── primitives.py        # debiasing, KL-ball projection, bisection, skewed reverse KL, top-K support
+│   ├── loss.py              # the TROPIC objective
+│   ├── opsd.py              # the OPSD loss (baseline)
+│   ├── model.py             # student / frozen teacher / pi^old passes of one LoRA model
+│   ├── data.py              # training data and the student, teacher and reference-only contexts
+│   ├── evaluation.py        # benchmarks and grading (Math-Verify)
+│   ├── rollout.py           # rollout sampling with transformers
+│   └── vllm_client.py       # rollout and evaluation sampling with vLLM replicas
+├── scripts/
+│   ├── train_tropic_qwen3_8b.sh
+│   ├── train_tropic_olmo3_7b_think.sh
+│   ├── train_tropic_qwen3_4b.sh
+│   ├── train_opsd_qwen3_8b.sh
+│   ├── train_opsd_olmo3_7b_think.sh
+│   └── evaluate.sh
+└── tests/                   # unit tests of the core package
 ```
 
-## What is verified vs. what is not
+## Installation
 
-- **Math primitives** (`tests/test_primitives.py`, `tests/test_baselines.py`,
-  `tests/test_eval.py`): every checkable property from the paper (step-size idle/active
-  behaviour, monotonic `phi(s)`, the Eq. 16 log-linear composition, the `D^(beta)` uniform
-  bound, the Proposition 5 drift bound, Remark 4 sparsification error, gradient isolation)
-  is unit-tested on synthetic distributions with fixed seeds. All pass.
-- **End-to-end pipeline correctness**: verified on CPU with Qwen2.5-0.5B-Instruct on GSM8K
-  (`scripts/smoke_run.ps1`) - no NaN/Inf, trust-region projection engages/disengages exactly
-  as Proposition 2 predicts on *real model logits*, not just synthetic ones
-  (`scripts/check_trust_region.py`).
-- **GPU run**: exercised live on a real 24GB GPU via `notebooks/TROPIC_vs_OPSD.ipynb`. This
-  surfaced several real bugs invisible on CPU - a device-mismatch crash (data tensors built on
-  CPU never moved to `model.device`), a CUDA OOM (a persistent second full model for `pi^old`,
-  plus full-sequence logits materialized over OPSD's often thousands-of-tokens reference
-  solutions), and a second OOM from a `free_model(model)` helper whose `del model` only ever
-  deleted its own local binding, never the caller's variable - all fixed (see
-  `tropic/model.py`/`tropic/rollout.py` docstrings, and the notebook's Section 4/8/9 notes).
-- **Training recipe and eval protocol both now match OPSD's own published Table 6/7/8 exactly**
-  (LoRA r=64/alpha=128, lr=5e-6, effective_batch_size=32, max_completion_length=1024,
-  training_steps=100; eval avg@12, full 30-problem benchmark sets, up to 38912 generated
-  tokens) - no reductions for time. This is a genuinely long run; see the notebook's intro
-  cell and config-cell comments for what drives the cost.
-- **Not yet verified**: actual task-level accuracy numbers from a completed full run (the
-  scale above is large enough that, as of this writing, no run has finished end to end).
+Training and vLLM run in two environments, because vLLM pins its own PyTorch and Transformers.
 
-## Quickstart (CPU smoke test)
-
-```powershell
+```bash
+# training
+conda create -n tropic python=3.11 -y && conda activate tropic
 pip install -r requirements.txt
-pytest tests/ -q
-powershell -File scripts/smoke_run.ps1
+
+# vLLM server for rollouts and evaluation
+conda create -n tropic-vllm python=3.11 -y
+conda run -n tropic-vllm pip install -r requirements-vllm.txt
+export VLLM=$(conda run -n tropic-vllm which vllm)   # used by the scripts below
 ```
 
-## GPU run (Qwen3-1.7B, OPSD's real data/benchmarks)
+vLLM 0.18.0 serves all three models, Qwen3 and Olmo-3; older releases such as 0.8.3 cannot load Olmo-3.
 
-Open `notebooks/TROPIC_vs_OPSD.ipynb` on a CUDA-capable Jupyter server (verified on a single
-24GB GPU) and run all cells top to bottom. It installs its own dependencies, trains TROPIC-P
-and the OPSD baseline (LoRA, matching OPSD's real training recipe) on
-`siyanzhao/Openthoughts_math_30k_opsd`, evaluates both on the full AIME24/AIME25/HMMT25 sets
-at OPSD's own avg@12 protocol, and prints a comparison table at the end. Set `DRY_RUN = True`
-first (the default) for a fast correctness check before committing to the full run.
+## Data
 
-## Honesty notes
+Training uses the mathematics subset of OpenThoughts released with OPSD
+([`siyanzhao/Openthoughts_math_30k_opsd`](https://huggingface.co/datasets/siyanzhao/Openthoughts_math_30k_opsd)),
+keeping the 29,434 problems whose reference solution is marked correct. Evaluation uses AIME 2025, AIME 2026 and
+HMMT February 2025 (30 problems each). All are downloaded from the Hugging Face Hub; to use local copies, set
+`TROPIC_TRAIN_DATA_PATH` (training set) and `TROPIC_EVAL_DATA_DIR` (one sub-folder per benchmark:
+`aime25`, `aime26`, `hmmt25`).
 
-- OPSD's own trainer code (`opsd_trainer.py`) could not be read verbatim (only partial
-  summaries were retrievable); `tropic/baselines.py` reconstructs the well-documented
-  *Generalized JSD* objective (Agarwal et al. 2024) that OPSD's README and training script
-  are built on (trl's experimental GOLD trainer, a descendant of `trl.GKDTrainer`), not a
-  line-for-line port. Treat the OPSD numbers in the comparison table as a faithful
-  reimplementation baseline, not OPSD's official released numbers.
-- TROLL's projection code (`discrete_trpl`) could not be fetched either; TROPIC's
-  projection (`tropic/primitives.py`) is implemented directly from Proposition 2's closed
-  form in `TROPIC_Version_Control.pdf`, not ported from TROLL.
+## Training
 
-## Citation
+Each script trains on GPU 0 and generates rollouts with vLLM replicas on GPUs 1-3:
 
-```bibtex
-@inproceedings{tropic2026,
-  title     = {Trust Regions for On-Policy Self-Distillation from Privileged Context},
-  author    = {Anonymous Submission},
-  year      = {2026}
-}
+```bash
+bash scripts/train_tropic_qwen3_8b.sh            # TROPIC, Qwen3-8B, seed 0
+SEED=1 bash scripts/train_tropic_qwen3_8b.sh     # other seeds
+bash scripts/train_tropic_olmo3_7b_think.sh      # TROPIC, Olmo-3-7B-Think
+bash scripts/train_tropic_qwen3_4b.sh            # TROPIC, Qwen3-4B (ablation model)
+bash scripts/train_opsd_qwen3_8b.sh              # OPSD baseline
+bash scripts/train_opsd_olmo3_7b_think.sh
 ```
+
+`TRAIN_GPU` and `ROLLOUT_GPUS` change the GPUs. Or call `train.py` directly; every default is the configuration
+of the paper:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python train.py --method tropic --model qwen3-8b --vllm-gpus 1,2,3
+python train.py --help
+```
+
+A run writes `outputs/<method>_<model>_seed<seed>/`: the LoRA checkpoints `checkpoint-<step>/` (TROPIC: steps
+10, 15, 20, 25, 40, 50, 75, 100; OPSD: 25, 50, 75, 100), `config.json`, and `train_log.json` with one record per
+step (loss, mean projection step `mean_s`, privileged gap `G_k`, KL between the student after and before the
+update, rollout length and truncation, generated tokens and teacher passes).
+
+## Evaluation
+
+```bash
+# base model and the evaluated checkpoints of TROPIC (all four GPUs serve vLLM replicas)
+bash scripts/evaluate.sh qwen3-8b outputs/tropic_qwen3-8b_seed0 10 15 20 25 40
+bash scripts/evaluate.sh qwen3-8b outputs/opsd_qwen3-8b_seed0 25 50 75 100
+
+# a single checkpoint
+python evaluate.py --model qwen3-8b --checkpoint outputs/tropic_qwen3-8b_seed0/checkpoint-20 --vllm-gpus 0,1,2,3
+```
+
+Scores are written to `eval_results.json` next to the checkpoint, and all responses to `eval_generations.json`.
+Following OPSD, a run is evaluated at several checkpoints and the best score per benchmark is reported.
+
+## Configuration
+
+| | Value |
+|---|---|
+| Optimizer / learning rate | AdamW (0.9, 0.999), 5e-6 constant, no warmup, weight decay 0.01 |
+| Effective batch size / training steps | 32 rollouts per update / 100 |
+| Max gradient norm | 0.1 |
+| LoRA rank / alpha / dropout | 64 / 128 / 0, on q, k, v, o, gate, up, down |
+| Precision | bf16 |
+| Rollouts | 1 per problem, at most 1,024 tokens, temperature 1.0, top-p 1.0, top-k -1 |
+| Student / teacher mode | thinking off / on; teacher = frozen initial model |
+| TROPIC | epsilon = 0.1, beta = 0.1, alpha = 0.25, top-K = 64, tail-mass floor 1e-5, 60 bisection steps, 1 update per batch |
+| OPSD | forward KL over the full vocabulary, temperature 1.1, per-entry clip 0.06 |
+| Evaluation | thinking mode, 38,912 new tokens, temperature 1.0, top-p 0.95, top-k -1, min-p 0, 12 samples per problem |
+| Evaluated checkpoints | TROPIC: 10, 15, 20, 25, 40; baselines and ablations: 25, 50, 75, 100 |
+
+## Tests
+
+```bash
+python -m pytest tests
+```
+
+## Acknowledgements
+
+The prompts, the training data and the OPSD baseline follow [OPSD](https://github.com/siyan-zhao/OPSD)
+(Zhao et al., 2026).

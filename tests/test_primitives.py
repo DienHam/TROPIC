@@ -1,8 +1,3 @@
-"""Phase 7: verify the TROPIC math primitives against the paper's own claims.
-
-Every test here operates on synthetic categorical distributions (no model,
-no tokenizer) so failures point straight at tropic/primitives.py.
-"""
 from __future__ import annotations
 
 import math
@@ -33,17 +28,12 @@ def _random_log_probs(*shape, seed):
     return normalize_log(logits)
 
 
-# ---------------------------------------------------------------------------
-# s == 1 iff idle; phi(s) == epsilon otherwise (Proposition 2)
-# ---------------------------------------------------------------------------
-
-
 def test_step_size_idle_when_already_inside_ball():
     log_teacher = _random_log_probs(16, seed=0)
     log_old = _random_log_probs(16, seed=1)
     kl_at_1 = kl_categorical(log_teacher, log_old).item()
 
-    epsilon = kl_at_1 + 1.0  # guaranteed inside the ball
+    epsilon = kl_at_1 + 1.0
     s = bisect_step_size(log_teacher, log_old, epsilon)
     assert torch.allclose(s, torch.tensor(1.0, dtype=torch.float64), atol=1e-8)
 
@@ -58,7 +48,7 @@ def test_step_size_hits_boundary_when_active():
     kl_at_1 = kl_categorical(log_teacher, log_old).item()
     assert kl_at_1 > 1e-3, "test fixture too close, regenerate with a different seed"
 
-    epsilon = 0.3 * kl_at_1  # guaranteed outside the ball -> must bisect
+    epsilon = 0.3 * kl_at_1
     log_pi_eps, s = project_to_kl_ball(log_teacher, log_old, epsilon)
     assert 0.0 < s.item() < 1.0
     achieved = kl_categorical(log_pi_eps, log_old).item()
@@ -69,7 +59,6 @@ def test_step_size_batched_mix_of_idle_and_active():
     log_teacher = _random_log_probs(5, 16, seed=4)
     log_old = _random_log_probs(5, 16, seed=5)
     kl_at_1 = kl_categorical(log_teacher, log_old)
-    # pick a per-row epsilon: idle for even rows, active for odd rows
     epsilon_per_row = torch.where(
         torch.arange(5) % 2 == 0, kl_at_1 + 1.0, 0.3 * kl_at_1
     )
@@ -81,11 +70,6 @@ def test_step_size_batched_mix_of_idle_and_active():
             assert 0.0 < s.item() < 1.0
             achieved = kl_categorical(log_pi_eps, log_old[i]).item()
             assert math.isclose(achieved, epsilon_per_row[i].item(), abs_tol=1e-6)
-
-
-# ---------------------------------------------------------------------------
-# phi is strictly increasing, phi(0)=0, phi'(s) = s * Var_s(u)  (Eq. 20)
-# ---------------------------------------------------------------------------
 
 
 def test_phi_monotonic_zero_at_origin_and_matches_derivative():
@@ -114,11 +98,6 @@ def test_phi_monotonic_zero_at_origin_and_matches_derivative():
         assert math.isclose(fd.item(), analytic.item(), rel_tol=1e-3, abs_tol=1e-5)
 
 
-# ---------------------------------------------------------------------------
-# Eq. 16: debias-then-project (two calls) == one-shot log-linear composition
-# ---------------------------------------------------------------------------
-
-
 def test_debias_and_project_matches_log_linear_composition():
     torch.manual_seed(8)
     logits_ctx = torch.randn(20, dtype=torch.float64)
@@ -139,11 +118,6 @@ def test_debias_is_identity_when_alpha_zero():
     assert torch.equal(out, logits_ctx)
 
 
-# ---------------------------------------------------------------------------
-# Proposition 4: 0 <= D^(beta)(p||q) <= log(1/beta); ratio <= 1/beta
-# ---------------------------------------------------------------------------
-
-
 def test_skewed_kl_uniform_bound_and_ratio():
     torch.manual_seed(10)
     for beta in (0.02, 0.1, 0.5, 1.0):
@@ -151,7 +125,6 @@ def test_skewed_kl_uniform_bound_and_ratio():
             log_p = normalize_log(torch.randn(24, dtype=torch.float64))
             log_q = normalize_log(torch.randn(24, dtype=torch.float64))
             if trial % 2 == 0:
-                # force q(v) -> 0 on a token where p has real mass (outlier case)
                 logits_q = torch.randn(24, dtype=torch.float64)
                 logits_q[0] = -50.0
                 log_q = normalize_log(logits_q)
@@ -164,11 +137,6 @@ def test_skewed_kl_uniform_bound_and_ratio():
             assert torch.all(ratio <= 1.0 / beta + 1e-6)
 
 
-# ---------------------------------------------------------------------------
-# Proposition 5: TV(pi^S, pi^old) <= 1/(1-beta) * sqrt(L1/2) + sqrt(eps/2)
-# ---------------------------------------------------------------------------
-
-
 def test_distillation_quality_bounds_drift():
     beta = 0.1
     epsilon = 0.15
@@ -176,7 +144,7 @@ def test_distillation_quality_bounds_drift():
     for trial in range(30):
         log_teacher = normalize_log(torch.randn(24, dtype=torch.float64))
         log_old = normalize_log(torch.randn(24, dtype=torch.float64))
-        log_pi_eps, _ = project_to_kl_ball(log_teacher, log_old, epsilon)  # guaranteed in B_t
+        log_pi_eps, _ = project_to_kl_ball(log_teacher, log_old, epsilon)
 
         log_student = normalize_log(torch.randn(24, dtype=torch.float64))
 
@@ -187,44 +155,32 @@ def test_distillation_quality_bounds_drift():
         assert lhs <= rhs + 1e-6, f"trial {trial}: {lhs} > {rhs}"
 
 
-# ---------------------------------------------------------------------------
-# Remark 4: sparsification error, single shared mask across distributions
-# ---------------------------------------------------------------------------
-
-
 def test_sparsification_shares_one_mask_and_respects_remark4_bound():
     torch.manual_seed(12)
     V, top_k, default_mass = 50, 10, 1e-5
-    log_p = normalize_log(torch.randn(V, dtype=torch.float64))  # e.g. pi^S
-    log_q = normalize_log(torch.randn(V, dtype=torch.float64))  # e.g. pi^old
-    log_r = normalize_log(torch.randn(V, dtype=torch.float64))  # e.g. pi-bar^T
+    log_p = normalize_log(torch.randn(V, dtype=torch.float64))
+    log_q = normalize_log(torch.randn(V, dtype=torch.float64))
+    log_r = normalize_log(torch.randn(V, dtype=torch.float64))
     sampled_token = torch.tensor(37)
 
     mask = build_shared_topk_mask(log_q.unsqueeze(0), sampled_token.unsqueeze(0), top_k).squeeze(0)
     assert sampled_token.item() in mask.tolist()
 
-    # the SAME mask tensor is reused for all three distributions
     log_p_sparse = apply_sparse_mask(log_p.unsqueeze(0), mask.unsqueeze(0), default_mass).squeeze(0)
     log_q_sparse = apply_sparse_mask(log_q.unsqueeze(0), mask.unsqueeze(0), default_mass).squeeze(0)
     log_r_sparse = apply_sparse_mask(log_r.unsqueeze(0), mask.unsqueeze(0), default_mass).squeeze(0)
     assert log_p_sparse.shape == log_q_sparse.shape == log_r_sparse.shape == (top_k + 1,)
 
-    # Remark 4: KL(p||q) <= gamma_s^-1 KL(p'||q') + delta*log(delta/q_min)
     kl_full = kl_categorical(log_p, log_q).item()
     kl_sparse = kl_categorical(log_p_sparse, log_q_sparse).item()
 
     q_kept_mass = log_q.exp()[mask].sum().item()
-    gamma_s = q_kept_mass  # renormalization constant used when building q'
+    gamma_s = q_kept_mass
     delta = max(1.0 - q_kept_mass, 1e-12)
     q_min = log_q.exp()[mask].min().item()
 
     bound = kl_sparse / gamma_s + delta * math.log(delta / q_min)
     assert kl_full <= bound + 1e-6, f"{kl_full} > {bound}"
-
-
-# ---------------------------------------------------------------------------
-# Gradient isolation: only the student branch may accumulate gradient.
-# ---------------------------------------------------------------------------
 
 
 def test_gradient_flows_only_through_student():
