@@ -55,7 +55,7 @@ conda run -n tropic-vllm pip install -r requirements-vllm.txt
 export VLLM=$(conda run -n tropic-vllm which vllm)   # used by the scripts below
 ```
 
-Qwen3 models run with vLLM 0.8.3, as in the paper. Olmo-3 needs a newer vLLM (we used 0.18.0).
+vLLM 0.18.0 serves all three models, Qwen3 and Olmo-3; older releases such as 0.8.3 cannot load Olmo-3.
 
 ## Data
 

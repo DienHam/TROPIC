@@ -1,4 +1,4 @@
 # Rollout and evaluation server, in its own environment (pass its `vllm` binary with --vllm-executable).
-# Qwen3 models: vLLM 0.8.3 (PyTorch 2.6.0, Transformers 4.51.0), as in the paper.
-# Olmo-3 is not supported by vLLM 0.8.3; use a newer release, e.g. vllm==0.18.0.
-vllm==0.8.3
+# vLLM 0.18.0 serves all three models, Qwen3 and Olmo-3 (older releases such as 0.8.3 cannot load Olmo-3);
+# it installs its own PyTorch (2.10) and Transformers (4.57).
+vllm==0.18.0
