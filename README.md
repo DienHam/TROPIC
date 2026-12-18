@@ -50,6 +50,7 @@ teacher) and SDPO (moving self-teacher that reads a correct rollout of the same 
 │   ├── train_sdpo_qwen3_8b.sh
 │   ├── train_sdpo_olmo3_7b_think.sh
 │   └── evaluate.sh
+├── logs/                    # per-step training logs of TROPIC and OPSD runs (see logs/README.md)
 └── tests/                   # unit tests of the core package
 ```
 
