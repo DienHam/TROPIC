@@ -16,19 +16,28 @@ teacher provides, at every position of a rollout:
 
 The target is computed over the 64 most likely tokens of the current policy plus one bucket for the remaining mass.
 
+The repository also contains the three on-policy baselines of the paper, trained with the same data, rollouts and
+budget: OPSD (frozen privileged teacher, clipped forward KL), RLSD (verifier reward, reweighted per token by the
+teacher) and SDPO (moving self-teacher that reads a correct rollout of the same group).
+
 ## Repository structure
 
 ```
-├── train.py                 # training entry point: TROPIC or the OPSD baseline
+├── train.py                 # training entry point: TROPIC, OPSD, RLSD or SDPO
 ├── evaluate.py              # evaluation entry point (vLLM): avg@12 / pass@12
 ├── tropic/
 │   ├── primitives.py        # debiasing, KL-ball projection, bisection, skewed reverse KL, top-K support
 │   ├── loss.py              # the TROPIC objective
-│   ├── opsd.py              # the OPSD loss (baseline)
+│   ├── opsd.py              # OPSD loss (baseline)
+│   ├── rlsd.py              # RLSD loss, teacher context and teacher refresh (baseline)
+│   ├── sdpo.py              # SDPO loss and self-teacher context (baseline)
 │   ├── model.py             # student / frozen teacher / pi^old passes of one LoRA model
 │   ├── data.py              # training data and the student, teacher and reference-only contexts
+│   ├── verifier_data.py     # the same data with final answers (RLSD, SDPO)
+│   ├── chat_prompt.py       # prompt rendering for RLSD and SDPO
 │   ├── evaluation.py        # benchmarks and grading (Math-Verify)
 │   ├── rollout.py           # rollout sampling with transformers
+│   ├── group_rollout.py     # a group of rollouts per prompt (RLSD, SDPO)
 │   └── vllm_client.py       # rollout and evaluation sampling with vLLM replicas
 ├── scripts/
 │   ├── train_tropic_qwen3_8b.sh
@@ -36,6 +45,10 @@ The target is computed over the 64 most likely tokens of the current policy plus
 │   ├── train_tropic_qwen3_4b.sh
 │   ├── train_opsd_qwen3_8b.sh
 │   ├── train_opsd_olmo3_7b_think.sh
+│   ├── train_rlsd_qwen3_8b.sh
+│   ├── train_rlsd_olmo3_7b_think.sh
+│   ├── train_sdpo_qwen3_8b.sh
+│   ├── train_sdpo_olmo3_7b_think.sh
 │   └── evaluate.sh
 └── tests/                   # unit tests of the core package
 ```
@@ -77,6 +90,10 @@ bash scripts/train_tropic_olmo3_7b_think.sh      # TROPIC, Olmo-3-7B-Think
 bash scripts/train_tropic_qwen3_4b.sh            # TROPIC, Qwen3-4B (ablation model)
 bash scripts/train_opsd_qwen3_8b.sh              # OPSD baseline
 bash scripts/train_opsd_olmo3_7b_think.sh
+bash scripts/train_rlsd_qwen3_8b.sh               # RLSD baseline
+bash scripts/train_rlsd_olmo3_7b_think.sh
+bash scripts/train_sdpo_qwen3_8b.sh               # SDPO baseline
+bash scripts/train_sdpo_olmo3_7b_think.sh
 ```
 
 `TRAIN_GPU` and `ROLLOUT_GPUS` change the GPUs. Or call `train.py` directly; every default is the configuration
@@ -88,16 +105,17 @@ python train.py --help
 ```
 
 A run writes `outputs/<method>_<model>_seed<seed>/`: the LoRA checkpoints `checkpoint-<step>/` (TROPIC: steps
-10, 15, 20, 25, 40, 50, 75, 100; OPSD: 25, 50, 75, 100), `config.json`, and `train_log.json` with one record per
-step (loss, mean projection step `mean_s`, privileged gap `G_k`, KL between the student after and before the
-update, rollout length and truncation, generated tokens and teacher passes).
+10, 15, 20, 25, 40, 50, 75, 100; baselines: 25, 50, 75, 100), `config.json`, and `train_log.json` with one record
+per step (loss, rollout length and truncation, generated tokens and teacher passes; for TROPIC also the mean
+projection step `mean_s`, the privileged gap `G_k` and the KL between the student after and before the update;
+for RLSD and SDPO the fraction of correct rollouts).
 
 ## Evaluation
 
 ```bash
 # base model and the evaluated checkpoints of TROPIC (all four GPUs serve vLLM replicas)
 bash scripts/evaluate.sh qwen3-8b outputs/tropic_qwen3-8b_seed0 10 15 20 25 40
-bash scripts/evaluate.sh qwen3-8b outputs/opsd_qwen3-8b_seed0 25 50 75 100
+bash scripts/evaluate.sh qwen3-8b outputs/opsd_qwen3-8b_seed0 25 50 75 100    # also RLSD and SDPO runs
 
 # a single checkpoint
 python evaluate.py --model qwen3-8b --checkpoint outputs/tropic_qwen3-8b_seed0/checkpoint-20 --vllm-gpus 0,1,2,3
@@ -118,7 +136,9 @@ Following OPSD, a run is evaluated at several checkpoints and the best score per
 | Rollouts | 1 per problem, at most 1,024 tokens, temperature 1.0, top-p 1.0, top-k -1 |
 | Student / teacher mode | thinking off / on; teacher = frozen initial model |
 | TROPIC | epsilon = 0.1, beta = 0.1, alpha = 0.25, top-K = 64, tail-mass floor 1e-5, 60 bisection steps, 1 update per batch |
-| OPSD | forward KL over the full vocabulary, temperature 1.1, per-entry clip 0.06 |
+| OPSD | forward KL over the full vocabulary, temperature 1.1, per-entry clip 0.06; frozen initial teacher |
+| RLSD | 8 rollouts x 4 problems per step, group-relative advantage, weight clip 0.2, lambda 0.5 decayed to 0 over 50 steps, teacher = copy of the policy refreshed every 20 steps, reads the final answer |
+| SDPO | 8 rollouts x 4 problems per step, failed rollouts distilled toward the policy prompted with a correct rollout of the group, generalized JSD (alpha 0.5) over the top-100 tokens plus a tail bucket |
 | Evaluation | thinking mode, 38,912 new tokens, temperature 1.0, top-p 0.95, top-k -1, min-p 0, 12 samples per problem |
 | Evaluated checkpoints | TROPIC: 10, 15, 20, 25, 40; baselines and ablations: 25, 50, 75, 100 |
 
@@ -131,4 +151,5 @@ python -m pytest tests
 ## Acknowledgements
 
 The prompts, the training data and the OPSD baseline follow [OPSD](https://github.com/siyan-zhao/OPSD)
-(Zhao et al., 2026).
+(Zhao et al., 2026); the RLSD baseline follows Self-Distilled RLVR (Yang et al., 2026) and the SDPO baseline
+[SDPO](https://github.com/lasgroup/SDPO) (Hubotter et al., 2026).
